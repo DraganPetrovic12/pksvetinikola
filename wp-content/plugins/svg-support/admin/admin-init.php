@@ -48,6 +48,14 @@ function bodhi_svg_support_settings_page() {
  * Sanitize and save settings
  */
 function bodhi_svgs_settings_sanitize($input) {
+	if ( ! is_array( $input ) ) {
+		// options.php sends nothing (null) when every box is unticked, which is an
+		// empty form. Anything else that isn't an array isn't a settings payload, so
+		// keep what's saved rather than fatal or wipe the settings
+		$saved = get_option( 'bodhi_svgs_settings' );
+		$input = ( empty( $input ) || ! is_array( $saved ) ) ? array() : $saved;
+	}
+
 	// Process all settings
 	$output = $input;
 	
@@ -77,6 +85,33 @@ function bodhi_svgs_settings_sanitize($input) {
 	
 	return $output;
 }
+
+/**
+ * Auto-save settings via AJAX (settings screen)
+ * Runs the same sanitize callback as the classic options.php flow.
+ */
+function bodhi_svgs_autosave_settings() {
+
+	check_ajax_referer( 'bodhi_svgs_autosave', 'nonce' );
+
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_send_json_error( array( 'message' => esc_html__( 'You can\'t play with this.', 'svg-support' ) ), 403 );
+	}
+
+	$raw = isset( $_POST['bodhi_svgs_settings'] ) ? wp_unslash( $_POST['bodhi_svgs_settings'] ) : array(); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitized below via map_deep + settings sanitize callback.
+
+	if ( ! is_array( $raw ) ) {
+		wp_send_json_error( array( 'message' => esc_html__( 'Invalid settings payload.', 'svg-support' ) ), 400 );
+	}
+
+	$clean = bodhi_svgs_settings_sanitize( map_deep( $raw, 'sanitize_text_field' ) );
+
+	update_option( 'bodhi_svgs_settings', $clean );
+
+	wp_send_json_success();
+
+}
+add_action( 'wp_ajax_bodhi_svgs_autosave', 'bodhi_svgs_autosave_settings' );
 
 /**
  * Register settings in the database
@@ -198,7 +233,14 @@ function bodhi_svgs_is_edit_page( $new_edit = null ) {
 }
 
 /**
- * Add rating text to footer on settings page
+ * Replace the admin footer text with a rating request on the plugin's settings
+ * and Media Library screens.
+ *
+ * This is a filter callback, so it must return the text (never echo it): later
+ * callbacks on admin_footer_text receive whatever is returned here.
+ *
+ * @param string $default The footer text from earlier callbacks.
+ * @return string
  */
 function bodhi_svgs_admin_footer_text( $default ) {
 
@@ -212,7 +254,7 @@ function bodhi_svgs_admin_footer_text( $default ) {
 		// translators: %1$s: Opening strong tag, %2$s: Closing strong tag, %3$s: Opening anchor tag for rating link, %4$s: Closing anchor tag
 		$text = esc_html__( 'If you like %1$sSVG Support%2$s please leave a %3$s★★★★★%4$s rating. A huge thanks in advance!', 'svg-support' );
 
-		echo wp_kses(
+		return wp_kses(
 			sprintf( 
 				$text,
 				$strong_open,
@@ -230,11 +272,9 @@ function bodhi_svgs_admin_footer_text( $default ) {
 			)
 		);
 
-	} else {
-
-		return $default;
-
 	}
+
+	return $default;
 
 }
 add_filter( 'admin_footer_text', 'bodhi_svgs_admin_footer_text' );

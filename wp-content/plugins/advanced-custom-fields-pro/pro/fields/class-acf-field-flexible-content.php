@@ -3,7 +3,7 @@
  * @package ACF
  * @author  WP Engine
  *
- * © 2025 Advanced Custom Fields (ACF®). All rights reserved.
+ * © 2026 Advanced Custom Fields (ACF®). All rights reserved.
  * "ACF" is a trademark of WP Engine.
  * Licensed under the GNU General Public License v2 or later.
  * https://www.gnu.org/licenses/gpl-2.0.html
@@ -68,6 +68,7 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 			$this->add_filter( 'acf/clone_field', array( $this, 'clone_any_field' ), 10, 2 );
 			$this->add_filter( 'acf/validate_field', array( $this, 'validate_any_field' ) );
 			$this->add_filter( 'acf/pre_render_fields', array( $this, 'pre_render_fields' ), 10, 2 );
+			$this->add_filter( 'acf/load_meta', array( $this, 'load_meta' ), 10, 2 );
 
 			// field filters
 			$this->add_field_filter( 'acf/get_sub_field', array( $this, 'get_sub_field' ), 10, 3 );
@@ -559,6 +560,12 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 
 			// loop through rows
 			foreach ( $value as $i => $l ) {
+				// ACF stores rows as 0, 1, 2… Skip any other key, since the row key becomes part of
+				// each sub field's input name.
+				if ( ! is_int( $i ) || $i < 0 ) {
+					continue;
+				}
+
 				// If the layout is disabled, prevent it from showing up on the frontend.
 				if ( $this->should_disable_layout( $i, $disabled_layouts ) ) {
 					continue;
@@ -626,12 +633,33 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 					array(
 						'action' => '',
 						'query'  => '',
+						'block'  => null,
 					)
 				);
 
+				$wp_block_type = null;
+
+				// If we are dealing with a flexible content field inside a block.
+				if ( ! empty( $args['block'] ) ) {
+					$block_data = json_decode( wp_unslash( $args['block'] ), true );
+
+					if ( JSON_ERROR_NONE === json_last_error() && is_array( $block_data ) && isset( $block_data['name'] ) ) {
+						$registry      = WP_Block_Type_Registry::get_instance();
+						$wp_block_type = $registry->get_registered( $block_data['name'] );
+					}
+				}
+
 				// If this is a block preview, disable the layout.
-				if ( ( $args['action'] === 'acf/ajax/fetch-block' && ! empty( $args['query']['preview'] ) ) ||
-					acf_get_data( 'acf_doing_block_preview' ) ) {
+				if (
+					// Blocks v2 preview check
+					(
+						$args['action'] === 'acf/ajax/fetch-block' &&
+						! empty( $args['query']['preview'] ) &&
+						( $wp_block_type && isset( $wp_block_type->acf_block_version ) && $wp_block_type->acf_block_version <= 2 )
+					) ||
+					// Blocks v3 preview check
+					acf_get_data( 'acf_doing_block_preview' )
+				) {
 					return true;
 				}
 
@@ -931,6 +959,36 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 		}
 
 		/**
+		 * Adds layout meta to the loaded ACF meta so it is copied to revisions (used by previews).
+		 *
+		 * @param array          $meta    The array of loaded ACF meta.
+		 * @param integer|string $post_id The post ID the meta was loaded from.
+		 * @return array
+		 */
+		public function load_meta( $meta, $post_id ) {
+			// Only post meta is copied to revisions.
+			if ( ! is_array( $meta ) || 'post' !== acf_decode_post_id( $post_id )['type'] ) {
+				return $meta;
+			}
+
+			foreach ( $meta as $name => $value ) {
+				// Flexible Content values are arrays of layout names with a reference key.
+				if ( ! isset( $meta[ '_' . $name ] ) || ! is_array( acf_maybe_unserialize( $value ) ) ) {
+					continue;
+				}
+
+				$layout_meta_name = '_' . $name . '_layout_meta';
+				$layout_meta      = acf_get_metadata_by_field( $post_id, array( 'name' => $layout_meta_name ) );
+
+				if ( is_array( $layout_meta ) ) {
+					$meta[ $layout_meta_name ] = $layout_meta;
+				}
+			}
+
+			return $meta;
+		}
+
+		/**
 		 * Returns an array of layouts that have been disabled for the current field.
 		 *
 		 * @since 6.5
@@ -1111,7 +1169,7 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 					unset( $row['acf_fc_layout_disabled'] );
 
 					if ( ! empty( $row['acf_fc_layout_custom_label'] ) ) {
-						$renamed_layouts[ $i ] = $row['acf_fc_layout_custom_label'];
+						$renamed_layouts[ $i ] = sanitize_text_field( $row['acf_fc_layout_custom_label'] );
 					}
 					unset( $row['acf_fc_layout_custom_label'] );
 
@@ -1170,8 +1228,16 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 		 */
 		public function delete_value( $post_id, $key, $field ) {
 
+			// Delete layout meta (disabled and renamed layouts).
+			acf_delete_metadata_by_field(
+				$post_id,
+				array(
+					'name' => '_' . $field['name'] . '_layout_meta',
+				)
+			);
+
 			// vars
-			$old_value = acf_get_metadata_by_field( $post_id, $field['name'] );
+			$old_value = acf_get_metadata_by_field( $post_id, $field );
 			$old_value = is_array( $old_value ) ? $old_value : array();
 
 			// bail early if no rows or no sub fields
@@ -1291,7 +1357,7 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 		public function ajax_layout_title() {
 
 			$options = acf_parse_args(
-				$_POST, // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified elsewhere.
+				$_POST, // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified below via acf_verify_ajax.
 				array(
 					'post_id'   => 0,
 					'i'         => 0,
@@ -1301,6 +1367,10 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 					'value'     => array(),
 				)
 			);
+
+			if ( ! acf_verify_ajax( $options['nonce'], $options['field_key'], true, 'flexible_content' ) ) {
+				die();
+			}
 
 			// load field
 			$field = acf_get_field( $options['field_key'] );
@@ -1652,6 +1722,47 @@ if ( ! class_exists( 'acf_field_flexible_content' ) ) :
 			}
 
 			return $value;
+		}
+
+		/**
+		 * Formats the field value for JSON-LD output.
+		 *
+		 * Each layout row outputs only sub fields mapped to a Schema.org property. A sub field mapped
+		 * to a Schema.org type sets the row's @type.
+		 *
+		 * @since 6.8.13
+		 *
+		 * @param mixed          $value   The value of the field.
+		 * @param integer|string $post_id The ID of the post.
+		 * @param array          $field   The field array.
+		 * @return mixed
+		 */
+		public function format_value_for_jsonld( $value, $post_id, $field ) {
+			if ( empty( $value ) || ! is_array( $value ) || empty( $field['layouts'] ) ) {
+				return null;
+			}
+
+			// Map layout names to their sub fields.
+			$layouts = array();
+			foreach ( $field['layouts'] as $layout ) {
+				$layouts[ $layout['name'] ] = $layout['sub_fields'] ?? array();
+			}
+
+			$items = array();
+
+			foreach ( $value as $row ) {
+				if ( ! is_array( $row ) || ! isset( $row['acf_fc_layout'] ) || empty( $layouts[ $row['acf_fc_layout'] ] ) ) {
+					continue;
+				}
+
+				$item = \ACF\AI\GEO\GEO::format_row_for_jsonld( $row, $layouts[ $row['acf_fc_layout'] ] );
+
+				if ( null !== $item ) {
+					$items[] = $item;
+				}
+			}
+
+			return empty( $items ) ? null : $items;
 		}
 	}
 

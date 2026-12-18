@@ -3,7 +3,7 @@
  * @package ACF
  * @author  WP Engine
  *
- * © 2025 Advanced Custom Fields (ACF®). All rights reserved.
+ * © 2026 Advanced Custom Fields (ACF®). All rights reserved.
  * "ACF" is a trademark of WP Engine.
  * Licensed under the GNU General Public License v2 or later.
  * https://www.gnu.org/licenses/gpl-2.0.html
@@ -957,6 +957,10 @@ if ( ! class_exists( 'acf_field_clone' ) ) :
 				die();
 			}
 
+			if ( ! acf_current_user_can_admin() ) {
+				die();
+			}
+
 			// disable field to allow clone fields to appear selectable
 			acf_disable_filter( 'clone' );
 
@@ -1241,6 +1245,22 @@ if ( ! class_exists( 'acf_field_clone' ) ) :
 			}
 
 			return $schema;
+		}
+
+		/**
+		 * Formats the field value for JSON-LD output.
+		 *
+		 * Only sub fields mapped to a Schema.org property are output, each formatted by its own field type.
+		 *
+		 * @since 6.8.13
+		 *
+		 * @param mixed          $value   The value of the field.
+		 * @param integer|string $post_id The ID of the post.
+		 * @param array          $field   The field array.
+		 * @return mixed
+		 */
+		public function format_value_for_jsonld( $value, $post_id, $field ) {
+			return \ACF\AI\GEO\GEO::format_object_for_jsonld( $value, $field, $this->name );
 		}
 	}
 

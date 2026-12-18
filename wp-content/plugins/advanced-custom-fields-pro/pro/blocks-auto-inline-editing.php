@@ -3,7 +3,7 @@
  * @package ACF
  * @author  WP Engine
  *
- * © 2025 Advanced Custom Fields (ACF®). All rights reserved.
+ * © 2026 Advanced Custom Fields (ACF®). All rights reserved.
  * "ACF" is a trademark of WP Engine.
  * Licensed under the GNU General Public License v2 or later.
  * https://www.gnu.org/licenses/gpl-2.0.html
@@ -35,7 +35,50 @@ function get_allowed_contenteditable_fields(): array {
  * @return array
  */
 function get_non_auto_inline_editing_fields(): array {
-	return array( 'repeater', 'flexible-content' );
+	return array( 'repeater', 'flexible_content' );
+}
+
+/**
+ * Returns true if the field's return type supports auto inline editing.
+ *
+ * Fields with multiple selection enabled, an array/object return_format, or a field type that
+ * always returns an array regardless of return_format, are skipped.
+ *
+ * @param array $field The field array.
+ * @return boolean
+ */
+function field_return_type_supports_auto_inline_editing( array $field ): bool {
+	// Some field types always return non-scalar values regardless of their return_format setting.
+	$always_non_scalar_types = array(
+		'checkbox',
+		'flexible_content',
+		'gallery',
+		'google_map',
+		'relationship',
+		'repeater',
+	);
+	if ( in_array( $field['type'] ?? '', $always_non_scalar_types, true ) ) {
+		$supports_auto_inline_editing = false;
+	} elseif ( ! empty( $field['multiple'] ) ) {
+		$supports_auto_inline_editing = false;
+	} elseif ( $field['type'] === 'taxonomy' && in_array( $field['field_type'] ?? '', array( 'checkbox', 'multi_select' ), true ) ) {
+		$supports_auto_inline_editing = false;
+	} else {
+		$return_format                = $field['return_format'] ?? '';
+		$supports_auto_inline_editing = ! in_array( $return_format, array( 'array', 'object' ), true );
+	}
+
+	/**
+	 * Filters whether a field supports auto inline editing.
+	 *
+	 * Return true to allow a field to be tracked for inline editing, false to skip it.
+	 *
+	 * @since 6.9.0
+	 *
+	 * @param bool  $supports_auto_inline_editing Whether the field supports auto inline editing.
+	 * @param array $field                        The field array.
+	 */
+	return (bool) apply_filters( 'acf/blocks/auto_inline_editing/field_return_type_supports_auto_inline_editing', $supports_auto_inline_editing, $field );
 }
 
 /**
@@ -50,9 +93,22 @@ function get_non_auto_inline_editing_fields(): array {
  */
 function populate_auto_inline_editing_values( $field_value, $post_id, $field ) {
 
-	global $acf_fields_used_in_block_render_template, $acf_blocks_doing_auto_inline_editing;
+	global $acf_fields_used_in_block_render_template, $acf_blocks_doing_auto_inline_editing, $acf_blocks_doing_auto_inline_editing_block_id;
 
 	if ( ! $acf_blocks_doing_auto_inline_editing || ! empty( $field['parent_repeater'] ) ) {
+		return $field_value;
+	}
+
+	// Only modify values for fields fetched against the current block's own post id.
+	// Calls like get_field( 'foo', $other_post_id ) target a different post and must be returned unmodified
+	// so block templates can rely on real values (e.g. for conditional logic) instead of placeholder strings.
+	if ( ! empty( $acf_blocks_doing_auto_inline_editing_block_id )
+		&& (string) $post_id !== (string) $acf_blocks_doing_auto_inline_editing_block_id ) {
+		return $field_value;
+	}
+
+	// Fields that return non-scalar values (arrays, objects) cannot be inline-edited.
+	if ( ! field_return_type_supports_auto_inline_editing( $field ) ) {
 		return $field_value;
 	}
 
@@ -82,33 +138,102 @@ add_filter( 'acf/format_value', __NAMESPACE__ . '\populate_auto_inline_editing_v
 /**
  * Applies inline editing attributes to dom elements if they contain field values.
  *
- * @param string  $path       The path to the render template for this block.
- * @param array   $block      The block data.
- * @param boolean $is_preview Whether we are in the block editor or not.
+ * @param string        $path       The path to the render template for this block.
+ * @param array         $block      The block data.
+ * @param string        $content    The block content.
+ * @param boolean       $is_preview Whether we are in the block editor or not.
+ * @param integer       $post_id    The current post being edited or viewed.
+ * @param WP_Block|null $wp_block   The block instance (since WP 5.5).
+ * @param array         $context    The block context array.
  * @return string
  */
-function apply_inline_editing_attributes_to_render_template( $path, $block, $is_preview ): string {
-	global $acf_fields_used_in_block_render_template, $acf_blocks_doing_auto_inline_editing;
+function apply_inline_editing_attributes_to_render_template( $path, $block, $content, $is_preview, $post_id, $wp_block, $context ): string {
+	global $acf_fields_used_in_block_render_template, $acf_blocks_doing_auto_inline_editing, $acf_blocks_doing_auto_inline_editing_block_id;
+
+	// Save the entire previous render context (fields collected, doing-flag, block id) so a
+	// nested ACF block render does not clobber the parent's tracked fields or active block id.
+	$previous_fields                    = is_array( $acf_fields_used_in_block_render_template ) ? $acf_fields_used_in_block_render_template : array();
+	$previous_doing_auto_inline_editing = ! empty( $acf_blocks_doing_auto_inline_editing );
+	$previous_block_id                  = $acf_blocks_doing_auto_inline_editing_block_id ?? null;
+
+	$acf_fields_used_in_block_render_template      = array();
+	$acf_blocks_doing_auto_inline_editing          = true;
+	$acf_blocks_doing_auto_inline_editing_block_id = $block['id'] ?? null;
+
+	ob_start();
+	include $path;
+	$html = ob_get_clean();
+
+	// Process the HTML before restoring the parent context - apply_inline_editing_attributes_to_html_string()
+	// reads $acf_fields_used_in_block_render_template via global, so it must see THIS block's field list.
+	$processed_html = apply_inline_editing_attributes_to_html_string( $html, $block );
+
+	$acf_fields_used_in_block_render_template      = $previous_fields;
+	$acf_blocks_doing_auto_inline_editing          = $previous_doing_auto_inline_editing;
+	$acf_blocks_doing_auto_inline_editing_block_id = $previous_block_id;
+
+	return $processed_html;
+}
+
+/**
+ * Applies inline editing attributes to dom elements if they contain field values.
+ *
+ * @param string        $render_callback The callback function that renders the block preview/output.
+ * @param array         $block           The block data.
+ * @param string        $content         The block content.
+ * @param boolean       $is_preview      Whether we are in the block editor or not.
+ * @param integer       $post_id         The current post being edited or viewed.
+ * @param WP_Block|null $wp_block        The block instance (since WP 5.5).
+ * @param array         $context         The block context array.
+ * @return string
+ */
+function apply_inline_editing_attributes_to_render_callback( $render_callback, $block, $content, $is_preview, $post_id, $wp_block, $context ): string {
+	global $acf_fields_used_in_block_render_template, $acf_blocks_doing_auto_inline_editing, $acf_blocks_doing_auto_inline_editing_block_id;
+
+	// Save the entire previous render context (fields collected, doing-flag, block id) so a
+	// nested ACF block render does not clobber the parent's tracked fields or active block id.
+	$previous_fields                    = is_array( $acf_fields_used_in_block_render_template ) ? $acf_fields_used_in_block_render_template : array();
+	$previous_doing_auto_inline_editing = ! empty( $acf_blocks_doing_auto_inline_editing );
+	$previous_block_id                  = $acf_blocks_doing_auto_inline_editing_block_id ?? null;
+
+	$acf_fields_used_in_block_render_template      = array();
+	$acf_blocks_doing_auto_inline_editing          = true;
+	$acf_blocks_doing_auto_inline_editing_block_id = $block['id'] ?? null;
+
+	ob_start();
+	call_user_func( $render_callback, $block, $content, $is_preview, $post_id, $wp_block, $context );
+	$html = ob_get_clean();
+
+	// Process the HTML before restoring the parent context - apply_inline_editing_attributes_to_html_string()
+	// reads $acf_fields_used_in_block_render_template via global, so it must see THIS block's field list.
+	$processed_html = apply_inline_editing_attributes_to_html_string( $html, $block );
+
+	$acf_fields_used_in_block_render_template      = $previous_fields;
+	$acf_blocks_doing_auto_inline_editing          = $previous_doing_auto_inline_editing;
+	$acf_blocks_doing_auto_inline_editing_block_id = $previous_block_id;
+
+	return $processed_html;
+}
+
+/**
+ * Applies inline editing attributes to dom elements if they contain field values.
+ *
+ * @param string $html_string The HTML string being processed.
+ * @param array  $block       The block data.
+ * @return string
+ */
+function apply_inline_editing_attributes_to_html_string( $html_string, $block ): string {
+	global $acf_fields_used_in_block_render_template;
 
 	// Don't apply autoInlineEditing if the current PHP doesn't include DOMDocument or DOMXPath.
 	if ( ! class_exists( 'DOMDocument' ) || ! class_exists( 'DOMXPath' ) ) {
-		ob_start();
-		include $path;
-		return ob_get_clean();
+		return $html_string;
 	}
 
 	$allowed_contenteditable_field_types = get_allowed_contenteditable_fields();
 	$non_auto_inline_editing_fields      = get_non_auto_inline_editing_fields();
 
-	$acf_fields_used_in_block_render_template = array();
-
-	$acf_blocks_doing_auto_inline_editing = true;
-
-	ob_start();
-	include $path;
-	$html = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>' . ob_get_clean();
-
-	$acf_blocks_doing_auto_inline_editing = false;
+	$html = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>' . $html_string;
 
 	// Load the HTML into DOMDocument
 	$dom = new \DOMDocument();
@@ -174,8 +299,10 @@ function apply_inline_editing_attributes_to_render_template( $path, $block, $is_
 
 							// phpcs:ignore WordPress.NamingConventions.ValidVariableName
 							if ( $field_value !== 'acf_auto_inline_editing_field_name_' . $field_slug ) {
+								// nodeValue would parse "&" as an entity reference and empty the element.
 								// phpcs:ignore WordPress.NamingConventions.ValidVariableName
-								$element->nodeValue = $field_value;
+								$element->textContent = '';
+								$element->appendChild( $dom->createTextNode( $field_value ) );
 							} else {
 								// phpcs:ignore WordPress.NamingConventions.ValidVariableName
 								$element->nodeValue = '';
@@ -196,7 +323,8 @@ function apply_inline_editing_attributes_to_render_template( $path, $block, $is_
 					// Remove the acf_auto_inline_editing_field_name_ placeholder from the text node.
 					if ( strpos( $top_level_text, 'acf_auto_inline_editing_field_name_' . $field_data['name'] ) !== false ) {
 						// phpcs:ignore WordPress.NamingConventions.ValidVariableName
-						$element->nodeValue = str_replace( 'acf_auto_inline_editing_field_name_' . $field_data['name'], '', $top_level_text );
+						$element->textContent = '';
+						$element->appendChild( $dom->createTextNode( str_replace( 'acf_auto_inline_editing_field_name_' . $field_data['name'], '', $top_level_text ) ) );
 					}
 				}
 			}
@@ -204,7 +332,7 @@ function apply_inline_editing_attributes_to_render_template( $path, $block, $is_
 
 		// If the value for this field matches the field slug, remove it.
 		// phpcs:ignore WordPress.NamingConventions.ValidVariableName
-		if ( str_starts_with( $top_level_text, 'acf_auto_inline_editing_field_name_' ) ) {
+		if ( strpos( $top_level_text, 'acf_auto_inline_editing_field_name_' ) === 0 ) {
 			// phpcs:ignore WordPress.NamingConventions.ValidVariableName
 			$element->textContent = '';
 		}

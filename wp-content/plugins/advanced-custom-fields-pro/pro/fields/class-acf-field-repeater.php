@@ -3,7 +3,7 @@
  * @package ACF
  * @author  WP Engine
  *
- * © 2025 Advanced Custom Fields (ACF®). All rights reserved.
+ * © 2026 Advanced Custom Fields (ACF®). All rights reserved.
  * "ACF" is a trademark of WP Engine.
  * Licensed under the GNU General Public License v2 or later.
  * https://www.gnu.org/licenses/gpl-2.0.html
@@ -330,7 +330,9 @@ if ( ! class_exists( 'acf_field_repeater' ) ) :
 			$value  = (int) $value;
 			$rows   = array();
 			$offset = 0;
-			$paged  = isset( $_POST['paged'] ) ? intval( $_POST['paged'] ) : 1; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified elsewhere.
+
+			// Pages start at 1. A lower page would give a negative offset, loading rows that aren't stored.
+			$paged = max( 1, isset( $_POST['paged'] ) ? intval( $_POST['paged'] ) : 1 ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified elsewhere.
 
 			// Ensure pagination is disabled inside blocks.
 			if ( acf_get_data( 'acf_inside_rest_call' ) || doing_action( 'wp_ajax_acf/ajax/fetch-block' ) ) {
@@ -345,7 +347,8 @@ if ( ! class_exists( 'acf_field_repeater' ) ) :
 				}
 
 				if ( doing_action( 'wp_ajax_acf/ajax/query_repeater' ) ) {
-					$offset = ( $paged - 1 ) * $rows_per_page; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified elsewhere.
+					// Never start before the first row, so no more than the stored rows are loaded.
+					$offset = max( 0, ( $paged - 1 ) * $rows_per_page );
 					$value  = min( $value, $offset + $rows_per_page );
 				} else {
 					$value = min( $value, $rows_per_page );
@@ -1079,9 +1082,6 @@ if ( ! class_exists( 'acf_field_repeater' ) ) :
 		public function ajax_get_rows() {
 			$args = acf_request_args(
 				array(
-					'field_name'    => '',
-					'field_key'     => '',
-					'field_prefix'  => '',
 					'post_id'       => 0,
 					'rows_per_page' => 0,
 					'refresh'       => false,
@@ -1089,27 +1089,48 @@ if ( ! class_exists( 'acf_field_repeater' ) ) :
 				)
 			);
 
-			if ( ! acf_verify_ajax( $args['nonce'], $args['field_key'], true ) ) {
+			// The nonce signs the field key, name, prefix and options page slug as rendered, so check the raw values,
+			// not acf_request_args()' wp_kses() output. See ACF_Repeater_Table::get_query_nonce_action().
+			$signed = array();
+			foreach ( array( 'field_key', 'field_name', 'field_prefix', 'options_page_slug' ) as $arg ) {
+				// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Verified as part of the nonce below.
+				$signed[ $arg ] = isset( $_REQUEST[ $arg ] ) && is_string( $_REQUEST[ $arg ] ) ? wp_unslash( $_REQUEST[ $arg ] ) : '';
+			}
+
+			$field        = acf_is_field_key( $signed['field_key'] ) ? acf_get_field( $signed['field_key'] ) : false;
+			$nonce_action = ACF_Repeater_Table::get_query_nonce_action( $signed['field_key'], $signed['field_name'], $signed['field_prefix'], $signed['options_page_slug'] );
+
+			if ( empty( $field['type'] ) || 'repeater' !== $field['type'] || ! acf_verify_ajax( $args['nonce'], $nonce_action ) ) {
 				$error = array( 'error' => __( 'Invalid nonce.', 'acf' ) );
 				wp_send_json_error( $error, 401 );
 			}
 
-			if ( '' === $args['field_name'] || '' === $args['field_key'] ) {
+			$post_id_info = acf_decode_post_id( acf_get_valid_post_id( $args['post_id'] ) );
+			if ( ! acf_current_user_can_edit_in_context( $post_id_info, $signed['options_page_slug'] ) ) {
+				$error = array( 'error' => __( 'Sorry, you do not have permission to do that.', 'acf' ) );
+				wp_send_json_error( $error, 403 );
+			}
+
+			if ( '' === $signed['field_name'] ) {
 				$error = array( 'error' => __( 'Invalid field key or name.', 'acf' ) );
 				wp_send_json_error( $error, 404 );
 			}
 
-			$field    = acf_get_field( $args['field_key'] );
 			$post_id  = acf_get_valid_post_id( $args['post_id'] );
 			$response = array();
 
-			if ( ! $field || ! $post_id ) {
+			if ( ! $post_id ) {
 				$error = array( 'error' => __( 'There was an error retrieving the field.', 'acf' ) );
 				wp_send_json_error( $error, 404 );
 			}
 
 			// Make sure we have a valid field.
 			$field = acf_validate_field( $field );
+
+			if ( empty( $field['pagination'] ) ) {
+				$error = array( 'error' => __( 'Pagination is not enabled for this field.', 'acf' ) );
+				wp_send_json_error( $error, 400 );
+			}
 
 			// Make sure that we only get a subset of the rows.
 			$this->is_rendering = true;
@@ -1124,20 +1145,122 @@ if ( ! class_exists( 'acf_field_repeater' ) ) :
 			 * We have to swap out the field name and prefix with the ones sent via JS,
 			 * as the repeater could be inside a subfield.
 			 */
-			$field['name']   = $args['field_name'];
-			$field['prefix'] = $args['field_prefix'];
+			$field['name']   = $signed['field_name'];
+			$field['prefix'] = $signed['field_prefix'];
 			$field['value']  = acf_get_value( $post_id, $field );
 
 			if ( $args['refresh'] ) {
 				$response['total_rows'] = (int) acf_get_metadata_by_field( $post_id, $field );
 			}
 
-			// Render the rows to be sent back via AJAX.
-			$field            = acf_prepare_field( $field );
-			$repeater_table   = new ACF_Repeater_Table( $field );
-			$response['rows'] = $repeater_table->rows( true );
+			// Render the rows to be sent back via AJAX, for the object the form was rendered for, so inputs
+			// that sign themselves for it (such as basic uploader nonces) verify when the form is saved.
+			$field          = acf_prepare_field( $field );
+			$repeater_table = new ACF_Repeater_Table( $field );
+
+			$args['options_page_slug'] = $signed['options_page_slug'];
+
+			_acf_in_field_render(
+				$this->get_ajax_render_id( $args ),
+				function () use ( $repeater_table, &$response ) {
+					$response['rows'] = $repeater_table->rows( true );
+				}
+			);
 
 			wp_send_json_success( $response );
+		}
+
+		/**
+		 * Returns the render ID of the form a paginated repeater's rows are loaded for.
+		 *
+		 * Matches the render IDs the forms use: options pages are rendered for the page, widgets for their
+		 * widget type, and other objects for their ACF post ID.
+		 *
+		 * @since 6.8.11
+		 *
+		 * @param array $args The request args.
+		 * @return string
+		 */
+		private function get_ajax_render_id( $args ) {
+			$slug = sanitize_text_field( (string) $args['options_page_slug'] );
+			if ( '' !== $slug ) {
+				return 'options/' . $slug;
+			}
+
+			$post_id = sanitize_text_field( (string) $args['post_id'] );
+			if ( preg_match( '/^widget_(.+)-\d+$/', $post_id, $matches ) ) {
+				return acf_form_widget::get_render_id( $matches[1] );
+			}
+
+			return $post_id;
+		}
+
+		/**
+		 * Returns an array of JSON-LD Property output types that are supported by this field type.
+		 *
+		 * @since 6.8
+		 *
+		 * @return string[]
+		 */
+		public function get_jsonld_output_types(): array {
+			return array( 'Thing', 'ItemList' );
+		}
+
+		/**
+		 * Formats the field value for JSON-LD output.
+		 *
+		 * @since 6.8.0
+		 *
+		 * @param mixed          $value   The value of the field.
+		 * @param integer|string $post_id The ID of the post.
+		 * @param array          $field   The field array.
+		 * @return mixed
+		 */
+		public function format_value_for_jsonld( $value, $post_id, $field ) {
+			if ( empty( $value ) || ! is_array( $value ) || empty( $field['sub_fields'] ) ) {
+				return null;
+			}
+
+			$output_format = \ACF\AI\GEO\GEO::get_field_output_format( $field, $this->name );
+
+			// Rows get the output format as their @type. For ItemList, items don't get the @type directly (they get wrapped in ListItem).
+			$row_type = ( ! empty( $output_format ) && 'ItemList' !== $output_format ) ? $output_format : null;
+
+			$items = array();
+
+			foreach ( $value as $row ) {
+				if ( ! is_array( $row ) ) {
+					continue;
+				}
+
+				$item = \ACF\AI\GEO\GEO::format_row_for_jsonld( $row, $field['sub_fields'], $row_type );
+
+				if ( null !== $item ) {
+					$items[] = $item;
+				}
+			}
+
+			if ( empty( $items ) ) {
+				return null;
+			}
+
+			// For ItemList, wrap items in the proper structure.
+			if ( 'ItemList' === $output_format ) {
+				$list_items = array();
+				foreach ( $items as $position => $item ) {
+					$list_items[] = array(
+						'@type'    => 'ListItem',
+						'position' => $position + 1,
+						'item'     => $item,
+					);
+				}
+				return array(
+					'@type'           => 'ItemList',
+					'itemListElement' => $list_items,
+				);
+			}
+
+			return $items;
 		}
 	}
 

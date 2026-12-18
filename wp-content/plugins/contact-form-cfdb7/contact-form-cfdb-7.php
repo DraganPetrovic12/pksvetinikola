@@ -8,8 +8,10 @@ Author URI: http://ciphercoin.com/
 Text Domain: contact-form-cfdb7
 License: GPL v2 or later
 Domain Path: /languages/
-Version: 1.3.5
+Version: 1.4.5
 */
+
+define('CFDB7_PLUGIN_FILE', __FILE__ );
 
 function cfdb7_create_table(){
 
@@ -110,7 +112,7 @@ function cfdb7_before_send_mail( $form_tag ) {
     $submission   = WPCF7_Submission::get_instance();
     $contact_form = $submission->get_contact_form();
     $tags_names   = array();
-    $strict_keys  = apply_filters('cfdb7_strict_keys', false);  
+    $strict_keys  = apply_filters('cfdb7_strict_keys', true);  
 
     if ( $submission ) {
 
@@ -136,6 +138,9 @@ function cfdb7_before_send_mail( $form_tag ) {
         foreach ($_FILES as $file_key => $file) {
             array_push($uploaded_files, $file_key);
         }
+
+        $files = apply_filters( 'cfdb7_before_file_copy', $files );
+
         foreach ($files as $file_key => $file) {
             $file = is_array( $file ) ? reset( $file ) : $file;
             if( empty($file) ) continue;
@@ -211,6 +216,7 @@ function cfdb7_init(){
         require_once 'inc/admin-subpage.php';
         require_once 'inc/admin-form-details.php';
         require_once 'inc/export-csv.php';
+        require_once 'inc/settings.php';
 
         do_action( 'cfdb7_admin_init' );
 
@@ -223,7 +229,8 @@ function cfdb7_init(){
 
             $csv->download_csv_file();
         }
-        new Cfdb7_Wp_Main_Page();
+        Cfdb7_Wp_Main_Page::getInstance();
+        CFDB7_Settings::getInstance();
     }
 }
 
@@ -248,7 +255,7 @@ function cfdb7_admin_notice() {
     $table_name    = $cfdb->prefix.'db7_forms';
     $totalItems    = $cfdb->get_var("SELECT COUNT(*) FROM $table_name WHERE form_post_id = '$form_post_id'");
 
-    if($totalItems < 1){
+    if($totalItems < 3){
         return;
     }
 
@@ -259,35 +266,77 @@ function cfdb7_admin_notice() {
         'contact-form-cfdb7'
     );
 
-    echo '<div class="notice notice-success is-dismissible"><p>';
+    $dismiss_url = wp_nonce_url(
+        add_query_arg(
+            [
+                'page'                => 'cfdb7-list.php',
+                'fid'                 => (int) $form_post_id,
+                'cfdb7-ignore-notice' => 1,
+            ],
+            admin_url( 'admin.php' )
+        ),
+        'cfdb7-ignore-notice'
+    ); 
+
+    echo '<div class="notice notice-success is-dismissible">';
 
     printf(
         __(
-            '%1$s If it\'s helpful, would you consider leaving a <strong>5-star review</strong> on WordPress?<br><br>
-            <a href="%3$s" class="button button-primary" target="_blank">⭐ Leave a review</a>
-            <a href="%2$s" class="button-link-delete">I already did</a> |
-            <a href="%2$s" class="button-link-delete">No, thanks</a>',
+            '<div style="padding: 12px 8px; max-width: 720px;">
+                <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 16px;">
+                    <span class="dashicons dashicons-testimonial" style="font-size: 28px; width: 28px; height: 28px; color: #2271b1;"></span>
+                    <div>
+                        <h2 style="margin: 0; font-size: 18px; line-height: 1.4;">Enjoying Contact Form CFDB7?</h2>
+                        <span style="color: #646970; font-size: 13px;">Your feedback helps us grow.</span>
+                    </div>
+                </div>
+
+                <div style="margin-bottom: 12px; color: #dba617; font-size: 21px; letter-spacing: 2px;">★★★★★</div>
+
+                <p style="font-size: 14px; line-height: 1.7; margin: 0 0 18px;">
+                    %1$s Help us make CFDB7 even better! If you find this plugin useful, please take a moment to leave us a <strong>5-star review</strong> on WordPress.org. Your support means a lot to us.
+                </p>
+
+                <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 14px;">
+                    <a href="%3$s"
+                    class="button button-primary"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style="padding: 4px 16px; height: auto;">
+                        Leave a 5-star review &rarr;
+                    </a>
+
+                    <span style="display: inline-flex; align-items: center; gap: 8px; line-height: 1;">
+                        <a href="%2$s" style="text-decoration: none; color: #646970;">
+                            Already reviewed
+                        </a>
+                        <span style="color: #c3c4c7;">|</span>
+                        <a href="%2$s" style="text-decoration: none; color: #646970;">
+                            Maybe later
+                        </a>
+                    </span>
+                </div>
+            </div>',
             'contact-form-cfdb7'
         ),
         esc_html( $message ),
-        esc_url( add_query_arg(
-                [
-                    'page'                => 'cfdb7-list.php',
-                    'fid'                 => (int) $form_post_id,
-                    'cfdb7-ignore-notice' => 1,
-                ],
-                admin_url( 'admin.php' )
-        ) ),
+        esc_url( $dismiss_url ),
         esc_url( 'https://wordpress.org/plugins/contact-form-cfdb7/' )
     );
 
-    echo '</p></div>';
+    echo '</div>';
     
 }
 
 function cfdb7_view_ignore_notice() {
 
     if ( isset($_GET['cfdb7-ignore-notice']) && '1' == $_GET['cfdb7-ignore-notice'] ) {
+
+        check_admin_referer( 'cfdb7-ignore-notice' );
+
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
 
         update_option( 'cfdb7_view_ignore_notice', 'true' );
     }

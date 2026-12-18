@@ -9,7 +9,7 @@
  * Plugin Name:       Advanced Custom Fields PRO
  * Plugin URI:        https://www.advancedcustomfields.com
  * Description:       Customize WordPress with powerful, professional and intuitive fields.
- * Version:           6.7.0.2
+ * Version:           6.8.13.1
  * Author:            WP Engine
  * Author URI:        https://wpengine.com/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=plugin_directory&utm_content=advanced_custom_fields
  * Update URI:        https://www.advancedcustomfields.com/pro
@@ -23,7 +23,7 @@
  * @package ACF
  * @author  WP Engine
  *
- * © 2025 Advanced Custom Fields (ACF®). All rights reserved.
+ * © 2026 Advanced Custom Fields (ACF®). All rights reserved.
  * "ACF" is a trademark of WP Engine.
  * Licensed under the GNU General Public License v2 or later.
  * https://www.gnu.org/licenses/gpl-2.0.html
@@ -45,7 +45,7 @@ if ( ! class_exists( 'ACF' ) ) {
 		 *
 		 * @var string
 		 */
-		public $version = '6.7.0.2';
+		public $version = '6.8.13.1';
 
 		/**
 		 * The plugin settings array.
@@ -53,6 +53,14 @@ if ( ! class_exists( 'ACF' ) ) {
 		 * @var array
 		 */
 		public $settings = array();
+
+		/**
+		 * The default settings, kept once ACF has set them up so they can be told apart from
+		 * values changed later in the request (acf_update_setting() changes $settings in place).
+		 *
+		 * @var array
+		 */
+		public $default_settings = array();
 
 		/**
 		 * The plugin data array.
@@ -151,6 +159,7 @@ if ( ! class_exists( 'ACF' ) ) {
 				'url'                     => plugin_dir_url( __FILE__ ),
 				'show_admin'              => true,
 				'show_updates'            => true,
+				'show_settings'           => true,
 				'enable_post_types'       => true,
 				'enable_options_pages_ui' => true,
 				'stripslashes'            => false,
@@ -182,6 +191,8 @@ if ( ! class_exists( 'ACF' ) ) {
 				'enable_bidirection'      => true,
 				'enable_block_bindings'   => true,
 				'enable_meta_box_cb_edit' => true,
+				'enable_abilities'        => true,
+				'enable_schema'           => false,
 			);
 
 			// Include autoloader.
@@ -214,6 +225,10 @@ if ( ! class_exists( 'ACF' ) ) {
 			acf_new_instance( 'ACF\Meta\User' );
 			acf_new_instance( 'ACF\Meta\Option' );
 
+			if ( defined( 'WP_CLI' ) && WP_CLI ) {
+				acf_new_instance( 'ACF\CLI\CLI' );
+			}
+
 			acf_include( 'includes/acf-hook-functions.php' );
 			acf_include( 'includes/acf-field-functions.php' );
 			acf_include( 'includes/acf-bidirectional-functions.php' );
@@ -236,6 +251,10 @@ if ( ! class_exists( 'ACF' ) ) {
 			if ( $first_activated_version && version_compare( $first_activated_version, '6.3', '>=' ) ) {
 				$this->settings['enable_shortcode'] = false;
 			}
+
+			// Keep the defaults now they're final (including the shortcode default above), before themes, plugins or the
+			// Settings page change any setting in memory.
+			$this->default_settings = $this->settings;
 
 			// Include core.
 			acf_include( 'includes/fields.php' );
@@ -299,8 +318,13 @@ if ( ! class_exists( 'ACF' ) ) {
 				acf_include( 'pro/acf-pro.php' );
 			}
 
+			if ( is_admin() ) {
+				acf_new_instance( 'ACF\Settings_Page\Settings_Page' );
+			}
+
 			if ( is_admin() && function_exists( 'acf_is_pro' ) && ! acf_is_pro() ) {
 				acf_include( 'includes/admin/admin-options-pages-preview.php' );
+				acf_include( 'includes/admin/admin-email-opt-in-banner.php' );
 			}
 
 			// Add actions.
@@ -467,6 +491,9 @@ if ( ! class_exists( 'ACF' ) ) {
 			if ( version_compare( get_bloginfo( 'version' ), '6.5', '>=' ) ) {
 				new ACF\Blocks\Bindings();
 			}
+
+			// Initialize ACF AI.
+			acf_new_instance( '\ACF\AI\AI' );
 
 			/**
 			 * Fires after ACF is completely "initialized".
@@ -741,6 +768,20 @@ if ( ! class_exists( 'ACF' ) ) {
 		public function update_setting( $name, $value ) {
 			$this->settings[ $name ] = $value;
 			return true;
+		}
+
+		/**
+		 * Returns a setting's default value, or null if it has no default.
+		 *
+		 * Unlike get_setting(), this isn't affected by acf_update_setting() calls made after ACF has loaded.
+		 *
+		 * @since 6.8.13
+		 *
+		 * @param string $name The setting name.
+		 * @return mixed
+		 */
+		public function get_default_setting( $name ) {
+			return $this->default_settings[ $name ] ?? null;
 		}
 
 		/**
